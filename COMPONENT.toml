@@ -1,17 +1,17 @@
 [component]
 name = "SigmaOS-tor"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "Tor daemon lifecycle and stream-isolation controller — torrc management, control-port auth, circuit/stream status, bootstrap monitoring, SOCKS reachability checks"
 upstream = []
 
 [contract]
-provides = ["tor","sigmaos-tor" "stream-isolation"]
+provides = ["tor", "sigmaos-tor", "stream-isolation"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "10 AAA lib tests + 5 CLI integration tests; fmt/clippy clean; torrc render/parse round-trip, control-port getinfo parsing, SOCKS isolation audit"
+next_milestone = "Real tor ControlPort protocol client (AUTHENTICATE/GETINFO over socket), stream/circuit listing, onion-service helpers"

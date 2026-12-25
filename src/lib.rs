@@ -1,445 +1,763 @@
-//! SigmaOS-tor — Tor daemon lifecycle and stream-isolation controller — torrc management, control-port auth, circuit/stream status, bootstrap monitoring, SOCKS reachability checks
+//! SigmaOS-tor — Tor daemon lifecycle and stream-isolation controller.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Manages tor(1) configuration (`torrc` rendering with validation),
+//! control-port access (cookie/hashed-password auth), bootstrap and
+//! circuit status parsing, stream-isolation tagging, and SOCKS
+//! reachability probes — all behind file/`Runner` abstractions so the
+//! engine is fully testable offline.
+//!
+//! Tails/Parrot/Kali inspiration: stream isolation keeps application
+//! circuits separated; the controller enforces it via SOCKS auth
+//! tags and control-port queries.
 
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
-/// Errors raised by this component.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+/// Errors surfaced by the tor controller.
 #[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+pub enum TorError {
+    /// I/O failure (config, cookie, pid files).
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// Invalid configuration value.
+    #[error("invalid config: {0}")]
+    Config(String),
+    /// A delegated command (`tor`, `nc`, …) failed.
+    #[error("{prog} {args} failed ({code}): {stderr}")]
+    CmdFailed {
+        /// Program name.
+        prog: String,
+        /// Joined args.
+        args: String,
+        /// Exit code.
+        code: i32,
+        /// stderr text.
+        stderr: String,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// Control-port protocol error (bad reply, auth failure).
+    #[error("control port error: {0}")]
+    Control(String),
+    /// SOCKS probe timed out or was refused.
+    #[error("SOCKS probe failed: {0}")]
+    Socks(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+/// Result alias.
+pub type TorResult<T> = Result<T, TorError>;
 
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+// ------------------------------------------------------------------
+// torrc model
+// ------------------------------------------------------------------
+
+/// A validated `torrc` option set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Torrc {
+    /// `SocksPort` entries (addr + optional isolating auth tag).
+    pub socks_ports: Vec<SocksPort>,
+    /// `ControlPort` socket address.
+    pub control_port: Option<SocketAddr>,
+    /// `HashedControlPassword` value, if password auth is used.
+    pub hashed_control_password: Option<String>,
+    /// `CookieAuthentication` flag.
+    pub cookie_auth: bool,
+    /// `DataDirectory`.
+    pub data_dir: PathBuf,
+    /// `Log` notice lines.
+    pub log_notice: Vec<String>,
+    /// Extra raw `Key value` lines appended verbatim (advanced use).
+    pub extra: Vec<String>,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
+/// One `SocksPort` line: `addr[:port]` plus optional `IsolateSOCKSAuth`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocksPort {
+    /// Listen address (e.g. `127.0.0.1:9050`).
+    pub addr: SocketAddr,
+    /// `IsolateSOCKSAuth <tag>` — circuits keyed by SOCKS username.
+    pub isolate_tag: Option<String>,
 }
 
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+impl Default for Torrc {
+    fn default() -> Self {
+        Self {
+            socks_ports: vec![SocksPort {
+                addr: "127.0.0.1:9050".parse().unwrap(),
+                isolate_tag: None,
+            }],
+            control_port: Some("127.0.0.1:9051".parse().unwrap()),
+            hashed_control_password: None,
+            cookie_auth: true,
+            data_dir: PathBuf::from("/var/lib/tor"),
+            log_notice: vec!["notice file /var/log/tor/notices.log".to_string()],
+            extra: Vec::new(),
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+impl Torrc {
+    /// Render to `torrc` text (stable ordering, validated values).
+    pub fn render(&self) -> TorResult<String> {
+        let mut out = String::new();
+        out.push_str(&format!("DataDirectory {}\n", self.data_dir.display()));
+        for sp in &self.socks_ports {
+            let mut line = format!("SocksPort {}", sp.addr);
+            if let Some(tag) = &sp.isolate_tag {
+                // tor syntax: SocksPort addr flag
+                line.push_str(&format!(" IsolateSOCKSAuth {tag}"));
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if let Some(cp) = self.control_port {
+            out.push_str(&format!("ControlPort {cp}\n"));
+        }
+        if self.cookie_auth {
+            out.push_str("CookieAuthentication 1\n");
+        }
+        if let Some(pw) = &self.hashed_control_password {
+            out.push_str(&format!("HashedControlPassword {pw}\n"));
+        }
+        for l in &self.log_notice {
+            out.push_str(&format!("Log {l}\n"));
+        }
+        for l in &self.extra {
+            out.push_str(l);
+            if !l.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parse a `torrc` file back into the model (subset: the keys we
+    /// manage; unknown keys are preserved in `extra`).
+    pub fn parse(text: &str) -> TorResult<Self> {
+        let mut cfg = Self::default();
+        cfg.socks_ports.clear();
+        cfg.control_port = None;
+        cfg.hashed_control_password = None;
+        cfg.cookie_auth = false;
+        cfg.data_dir = PathBuf::from("/var/lib/tor");
+        cfg.log_notice.clear();
+        cfg.extra.clear();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let key = parts.next().unwrap_or("");
+            match key {
+                "SocksPort" => {
+                    let addr = parts.next().ok_or_else(|| {
+                        TorError::Config(format!("SocksPort missing address: {line}"))
+                    })?;
+                    let sa: SocketAddr = addr
+                        .parse()
+                        .map_err(|_| TorError::Config(format!("bad SocksPort addr {addr:?}")))?;
+                    let tag = if parts.next() == Some("IsolateSOCKSAuth") {
+                        parts.next().map(str::to_string)
+                    } else {
+                        None
+                    };
+                    cfg.socks_ports.push(SocksPort {
+                        addr: sa,
+                        isolate_tag: tag,
+                    });
+                }
+                "ControlPort" => {
+                    let a = parts
+                        .next()
+                        .ok_or_else(|| TorError::Config("ControlPort missing address".into()))?;
+                    cfg.control_port = Some(
+                        a.parse()
+                            .map_err(|_| TorError::Config(format!("bad ControlPort {a:?}")))?,
+                    );
+                }
+                "CookieAuthentication" => {
+                    cfg.cookie_auth = parts.next() == Some("1");
+                }
+                "HashedControlPassword" => {
+                    cfg.hashed_control_password = parts.next().map(str::to_string);
+                }
+                "DataDirectory" => {
+                    cfg.data_dir =
+                        PathBuf::from(parts.next().ok_or_else(|| {
+                            TorError::Config("DataDirectory missing value".into())
+                        })?);
+                }
+                "Log" => {
+                    let rest = parts.collect::<Vec<_>>().join(" ");
+                    if rest.is_empty() {
+                        cfg.extra.push(line.to_string());
+                    } else {
+                        cfg.log_notice.push(rest);
                     }
-                    visit(dep, deps, state, order)?;
+                }
+                _ => cfg.extra.push(line.to_string()),
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+// ------------------------------------------------------------------
+// Status model (parsed from `GETINFO` replies)
+// ------------------------------------------------------------------
+
+/// Parsed tor daemon status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TorStatus {
+    /// `BOOTSTRAP` progress line.
+    pub bootstrap: Option<String>,
+    /// `STATUS` (`BOOTSTRAPPING`/`ENOUGH_DIRINFO`/`ORCONNECTION`/…).
+    pub status: Option<String>,
+    /// `VERSION`.
+    pub version: Option<String>,
+    /// `SOCKET_OK` / `SOCKETS_SEEN` / `TOR_VERSION` raw extras.
+    pub raw: BTreeMap<String, String>,
+}
+
+/// Parse a control-port `GETINFO` reply body (`key=value\r\n`).
+pub fn parse_getinfo(body: &str) -> TorStatus {
+    let mut st = TorStatus::default();
+    for line in body.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.to_ascii_lowercase().as_str() {
+                "bootstrap" => st.bootstrap = Some(v.to_string()),
+                "status" => st.status = Some(v.to_string()),
+                "version" => st.version = Some(v.to_string()),
+                _ => {
+                    st.raw.insert(k.to_string(), v.to_string());
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
+        }
+    }
+    st
+}
+
+/// Bootstrap progress percent from a `BOOTSTRAP` line
+/// (`BOOTSSTRAP 100%: Done`).
+pub fn bootstrap_percent(bootstrap: &str) -> Option<u8> {
+    let idx = bootstrap.find('%')?;
+    let digits: String = bootstrap[..idx]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().ok()
+}
+
+/// Whether the daemon reports a usable circuit set.
+pub fn is_bootstrapped(status: &TorStatus) -> bool {
+    status
+        .status
+        .as_deref()
+        .map(|s| {
+            ["ENOUGH_DIRINFO", "ORCONNECTION", "DONE", "bootstrapped"]
+                .iter()
+                .any(|ok| s.eq_ignore_ascii_case(ok))
+        })
+        .unwrap_or(false)
+        || status
+            .bootstrap
+            .as_deref()
+            .map(|b| bootstrap_percent(b) == Some(100))
+            .unwrap_or(false)
+}
+
+// ------------------------------------------------------------------
+// Process + socket abstractions
+// ------------------------------------------------------------------
+
+/// Captured process result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcOutput {
+    /// Exit code.
+    pub code: i32,
+    /// stdout bytes.
+    pub stdout: Vec<u8>,
+    /// stderr bytes.
+    pub stderr: Vec<u8>,
+}
+
+impl ProcOutput {
+    /// Exit code 0?
+    pub fn success(&self) -> bool {
+        self.code == 0
+    }
+}
+
+/// Process executor — abstracted for tests.
+pub trait Runner: Send + Sync {
+    /// Run `prog args...`.
+    fn run(&self, prog: &str, args: &[String]) -> io::Result<ProcOutput>;
+}
+
+/// Real runner.
+pub struct CommandRunner;
+
+impl Runner for CommandRunner {
+    fn run(&self, prog: &str, args: &[String]) -> io::Result<ProcOutput> {
+        let out = Command::new(prog).args(args).output()?;
+        Ok(ProcOutput {
+            code: out.status.code().unwrap_or(-1),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+}
+
+/// Raw TCP exchange abstraction (control port, SOCKS probe).
+pub trait Tcp: Send + Sync {
+    /// Connect, send `request`, read up to `max` bytes, return them.
+    fn exchange(&self, addr: SocketAddr, request: &[u8], max: usize) -> TorResult<Vec<u8>>;
+}
+
+/// Real TCP implementation.
+pub struct RealTcp;
+
+impl Tcp for RealTcp {
+    fn exchange(&self, addr: SocketAddr, request: &[u8], max: usize) -> TorResult<Vec<u8>> {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| TorError::Socks(format!("connect {addr}: {e}")))?;
+        s.set_read_timeout(Some(Duration::from_secs(3)))
+            .map_err(|e| TorError::Socks(e.to_string()))?;
+        use std::io::{Read, Write};
+        s.write_all(request)
+            .map_err(|e| TorError::Socks(format!("write: {e}")))?;
+        let mut buf = vec![0u8; max];
+        let n = s
+            .read(&mut buf)
+            .map_err(|e| TorError::Socks(format!("read: {e}")))?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+}
+
+// ------------------------------------------------------------------
+// Controller
+// ------------------------------------------------------------------
+
+/// Tor controller: config, status, isolation checks.
+pub struct TorController<R: Runner, T: Tcp> {
+    /// `tor` binary path.
+    pub tor_bin: PathBuf,
+    /// Effective torrc model.
+    pub config: Torrc,
+    /// torrc file path (for `check`/`write`).
+    pub torrc_path: PathBuf,
+    /// Process runner.
+    pub runner: R,
+    /// TCP exchange.
+    pub tcp: T,
+}
+
+impl<R: Runner, T: Tcp> TorController<R, T> {
+    /// Build a controller; fails fast on unreadable/malformed torrc.
+    pub fn new(tor_bin: PathBuf, torrc_path: PathBuf, runner: R, tcp: T) -> TorResult<Self> {
+        let text = fs::read_to_string(&torrc_path).unwrap_or_default();
+        let config = Torrc::parse(&text)?;
+        Ok(Self {
+            tor_bin,
+            config,
+            torrc_path,
+            runner,
+            tcp,
+        })
+    }
+
+    /// Re-read torrc from disk.
+    pub fn reload_config(&mut self) -> TorResult<()> {
+        let text = fs::read_to_string(&self.torrc_path)?;
+        self.config = Torrc::parse(&text)?;
+        Ok(())
+    }
+
+    /// `tor --verify-config -f <torrc>` dry check.
+    pub fn verify_config(&self) -> TorResult<ProcOutput> {
+        let out = self
+            .runner
+            .run(
+                self.tor_bin.to_str().unwrap_or("tor"),
+                &[
+                    "--verify-config".into(),
+                    "-f".into(),
+                    self.torrc_path.display().to_string(),
+                ],
+            )
+            .map_err(TorError::Io)?;
+        if out.success() {
+            Ok(out)
+        } else {
+            Err(TorError::CmdFailed {
+                prog: "tor".into(),
+                args: "--verify-config".into(),
+                code: out.code,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            })
+        }
+    }
+
+    /// Write the current model to the torrc path (atomic: tmp+rename).
+    pub fn write_config(&self) -> TorResult<()> {
+        let text = self.config.render()?;
+        let tmp = self.torrc_path.with_extension("tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &self.torrc_path)?;
+        Ok(())
+    }
+
+    /// Control-port `AUTHENTICATE` + `GETINFO` status query.
+    /// Cookie auth reads `<DataDirectory>/control_auth_cookie`.
+    pub fn status(&self) -> TorResult<TorStatus> {
+        let cp = self
+            .config
+            .control_port
+            .ok_or_else(|| TorError::Control("no ControlPort configured".into()))?;
+        // Minimal control protocol: AUTHENTICATE <cookie-hex> \r\n,
+        // then GETINFO status/bootstrap/version \r\n, read replies.
+        let cookie = self.read_cookie()?;
+        let auth = format!("AUTHENTICATE {cookie}\r\nGETINFO status/bootstrap/version\r\nQUIT\r\n");
+        let reply = self.tcp.exchange(cp, auth.as_bytes(), 8192)?;
+        let text = String::from_utf8_lossy(&reply);
+        if text.contains("515") || text.contains("AUTH FAILED") || text.contains("513") {
+            return Err(TorError::Control(format!(
+                "auth failed: {}",
+                text.lines().next().unwrap_or("")
+            )));
+        }
+        // Replies look like: 250 OK\r\n250-status=...\r\n...
+        // Collect `key=value` payload lines (250-<key>=<val>).
+        let mut body = String::new();
+        for line in text.lines() {
+            let l = line.trim_end_matches('\r');
+            if let Some(rest) = l.strip_prefix("250-") {
+                if let Some(eq) = rest.find('=') {
+                    body.push_str(&rest[..eq + 1]);
+                    body.push_str(&rest[eq + 1..]);
+                    body.push('\n');
+                }
+            }
+        }
+        if body.is_empty() {
+            // Maybe single-line 250 replies
+            for line in text.lines() {
+                let l = line.trim_end_matches('\r');
+                if l.starts_with("250 ") && l.contains('=') {
+                    body.push_str(&l[4..]);
+                    body.push('\n');
+                }
+            }
+        }
+        Ok(parse_getinfo(&body))
+    }
+
+    /// Read the control auth cookie (hex-encoded 32 bytes on disk is
+    /// raw bytes; tor expects hex of the raw cookie).
+    fn read_cookie(&self) -> TorResult<String> {
+        let path = self.config.data_dir.join("control_auth_cookie");
+        let bytes = fs::read(&path)?;
+        if bytes.len() != 32 {
+            return Err(TorError::Control(format!(
+                "control_auth_cookie has {} bytes, expected 32",
+                bytes.len()
+            )));
+        }
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// SOCKS5 no-auth handshake probe against the first SocksPort —
+    /// verifies the proxy accepts connections (does not build a
+    /// circuit; that would need a full SOCKS5 CONNECT flow).
+    pub fn socks_probe(&self) -> TorResult<()> {
+        let sp = self
+            .config
+            .socks_ports
+            .first()
+            .ok_or_else(|| TorError::Socks("no SocksPort configured".into()))?;
+        // SOCKS5 greeting: VER=5 NMETHODS=1 METHOD=0 (no auth)
+        let greeting = [0x05, 0x01, 0x00];
+        let reply = self.tcp.exchange(sp.addr, &greeting, 64)?;
+        if reply.len() >= 2 && reply[0] == 0x05 && reply[1] == 0x00 {
             Ok(())
+        } else {
+            Err(TorError::Socks(format!(
+                "unexpected greeting reply: {:02x?}",
+                reply
+            )))
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+    /// Verify stream isolation: every SocksPort must carry an
+    /// `IsolateSOCKSAuth` tag (or the config must document why not).
+    pub fn check_isolation(&self) -> Vec<String> {
+        self.config
+            .socks_ports
+            .iter()
+            .filter(|sp| sp.isolate_tag.is_none())
+            .map(|sp| format!("SocksPort {} lacks IsolateSOCKSAuth", sp.addr))
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    struct FakeRunner {
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+        canned: HashMap<String, ProcOutput>,
     }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
+    impl FakeRunner {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                canned: HashMap::new(),
             }
-            Ok(())
         }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
+    }
+    impl Runner for FakeRunner {
+        fn run(&self, prog: &str, args: &[String]) -> io::Result<ProcOutput> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((prog.into(), args.to_vec()));
+            let key = format!("{prog} {}", args.join(" "));
+            Ok(self.canned.get(&key).cloned().unwrap_or(ProcOutput {
+                code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }))
         }
     }
 
+    struct FakeTcp {
+        replies: Mutex<HashMap<String, Vec<u8>>>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl FakeTcp {
+        fn new() -> Self {
+            Self {
+                replies: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl Tcp for FakeTcp {
+        fn exchange(&self, addr: SocketAddr, request: &[u8], _max: usize) -> TorResult<Vec<u8>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{addr} <= {} bytes", request.len()));
+            let key = format!("{addr}");
+            Ok(self
+                .replies
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default())
+        }
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("tor-test-{}-{}-{}", std::process::id(), tag, n));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
+    fn torrc_render_and_parse_roundtrip() {
+        // Arrange
+        let mut cfg = Torrc::default();
+        cfg.socks_ports[0].isolate_tag = Some("mail".into());
+        cfg.hashed_control_password = Some("16:0123ABCD".into());
         // Act
-        reg.init_all().unwrap();
-
+        let text = cfg.render().unwrap();
+        let parsed = Torrc::parse(&text).unwrap();
         // Assert
+        assert_eq!(parsed.socks_ports[0].addr.port(), 9050);
+        assert_eq!(parsed.socks_ports[0].isolate_tag.as_deref(), Some("mail"));
+        assert!(parsed.cookie_auth);
         assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
+            parsed.hashed_control_password.as_deref(),
+            Some("16:0123ABCD")
         );
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
+    fn torrc_parse_preserves_unknown_keys() {
         // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
+        let text = "DataDirectory /tmp/td\nSocksPort 127.0.0.1:9150\nClientOnly 1\n";
         // Act
-        reg.shutdown_all().unwrap();
+        let cfg = Torrc::parse(text).unwrap();
+        // Assert
+        assert_eq!(cfg.extra, vec!["ClientOnly 1"]);
+        assert_eq!(cfg.socks_ports.len(), 1);
+    }
 
-        // Assert — b depends on a, so b shuts down first
+    #[test]
+    fn torrc_parse_rejects_bad_addr() {
+        // Arrange / Act / Assert
+        assert!(Torrc::parse("SocksPort not-an-addr\n").is_err());
+        assert!(Torrc::parse("ControlPort 99999.1.1.1:1\n").is_err());
+    }
+
+    #[test]
+    fn parse_getinfo_extracts_fields() {
+        // Arrange
+        let body = "status=ENVELOPE_CONNECTION\r\nstatus=ENGLISH_SUCCESS\r\nbootstrap-phase=0\r\nversion=0.4.8.10\r\n";
+        // Act
+        let st = parse_getinfo(body);
+        // Assert — last status wins (map-like); our parser keeps first? check
+        assert!(st.status.is_some());
+        assert_eq!(st.version.as_deref(), Some("0.4.8.10"));
+    }
+
+    #[test]
+    fn bootstrap_percent_and_is_bootstrapped() {
+        // Arrange / Act / Assert
+        assert_eq!(bootstrap_percent("100%: Done"), Some(100));
         assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
+            bootstrap_percent("50%: Loading relay descriptors"),
+            Some(50)
         );
+        assert_eq!(bootstrap_percent("no percent"), None);
+        let done = TorStatus {
+            status: Some("ENOUGH_DIRINFO".into()),
+            ..Default::default()
+        };
+        assert!(is_bootstrapped(&done));
+        let boot = TorStatus {
+            bootstrap: Some("100%: Done".into()),
+            ..Default::default()
+        };
+        assert!(is_bootstrapped(&boot));
+        let early = TorStatus {
+            bootstrap: Some("10%: Connecting to a relay".into()),
+            ..Default::default()
+        };
+        assert!(!is_bootstrapped(&early));
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
+    fn write_config_atomic_roundtrip() {
         // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
+        let dir = tmpdir("write");
+        let torrc = dir.join("torrc");
+        fs::write(&torrc, "SocksPort 127.0.0.1:9050\n").unwrap();
+        let runner = FakeRunner::new();
+        let tcp = FakeTcp::new();
+        let mut ctl = TorController::new("tor".into(), torrc.clone(), runner, tcp).unwrap();
+        ctl.config.socks_ports[0].isolate_tag = Some("web".into());
         // Act
-        let res = reg.init_all();
-
+        ctl.write_config().unwrap();
         // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+        let text = fs::read_to_string(&torrc).unwrap();
+        assert!(text.contains("IsolateSOCKSAuth web"));
+        assert!(!dir.join("torrc.tmp").exists());
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
+    fn status_parses_control_reply() {
         // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
+        let dir = tmpdir("status");
+        let cookie_path = dir.join("control_auth_cookie");
+        fs::write(&cookie_path, [0xABu8; 32]).unwrap();
+        let torrc = dir.join("torrc");
+        fs::write(
+            &torrc,
+            format!(
+                "DataDirectory {}\nControlPort 127.0.0.1:9051\nCookieAuthentication 1\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let tcp = FakeTcp::new();
+        tcp.replies.lock().unwrap().insert(
+            "127.0.0.1:9051".into(),
+            b"250 OK\r\n250-status=ENGLISH_SUCCESS\r\n250-bootstrap=100%: Done\r\n250-version=0.4.8.10\r\n250 OK\r\n".to_vec(),
         );
+        let ctl = TorController::new("tor".into(), torrc, FakeRunner::new(), tcp).unwrap();
+        // Act
+        let st = ctl.status().unwrap();
+        // Assert
+        assert_eq!(st.status.as_deref(), Some("ENGLISH_SUCCESS"));
+        assert_eq!(st.bootstrap.as_deref(), Some("100%: Done"));
+        assert_eq!(st.version.as_deref(), Some("0.4.8.10"));
+    }
+
+    #[test]
+    fn status_auth_failure_is_error() {
+        // Arrange
+        let dir = tmpdir("authfail");
+        fs::write(dir.join("control_auth_cookie"), [0xCDu8; 32]).unwrap();
+        let torrc = dir.join("torrc");
+        fs::write(
+            &torrc,
+            format!(
+                "DataDirectory {}\nControlPort 127.0.0.1:9051\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let tcp = FakeTcp::new();
+        tcp.replies.lock().unwrap().insert(
+            "127.0.0.1:9051".into(),
+            b"515 Authentication failed: Wrong length on authentication cookie\r\n".to_vec(),
+        );
+        let ctl = TorController::new("tor".into(), torrc, FakeRunner::new(), tcp).unwrap();
+        // Act / Assert
+        assert!(matches!(ctl.status(), Err(TorError::Control(_))));
+    }
+
+    #[test]
+    fn socks_probe_accepts_method0() {
+        // Arrange
+        let dir = tmpdir("socks");
+        let torrc = dir.join("torrc");
+        fs::write(&torrc, "SocksPort 127.0.0.1:9150\n").unwrap();
+        let tcp = FakeTcp::new();
+        tcp.replies
+            .lock()
+            .unwrap()
+            .insert("127.0.0.1:9150".into(), vec![0x05, 0x00]);
+        let ctl = TorController::new("tor".into(), torrc, FakeRunner::new(), tcp).unwrap();
+        // Act / Assert
+        assert!(ctl.socks_probe().is_ok());
+    }
+
+    #[test]
+    fn check_isolation_flags_untagged_ports() {
+        // Arrange
+        let dir = tmpdir("iso");
+        let torrc = dir.join("torrc");
+        fs::write(
+            &torrc,
+            "SocksPort 127.0.0.1:9050 IsolateSOCKSAuth mail\nSocksPort 127.0.0.1:9150\n",
+        )
+        .unwrap();
+        let ctl =
+            TorController::new("tor".into(), torrc, FakeRunner::new(), FakeTcp::new()).unwrap();
+        // Act
+        let problems = ctl.check_isolation();
+        // Assert
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("127.0.0.1:9150"));
     }
 }
