@@ -11,14 +11,14 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust — 3 source file(s), ~1087 LOC
 - **Language:** rust · **Maturity:** Beta
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** chore: scaffold SigmaOS-tor component (2026-12-25)
-- **Working tree:** 13 uncommitted change(s)
+- **Last commit:** feat: implement torrc/controller engine and sigmaos-tor CLI (2026-12-25)
+- **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-tor.git
 - **Unpushed commits:** 0
-- **Registry:** NOT in COMPONENTS.toml
+- **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** **MISSING** `tools-sigmaos.sh`
 - **Provides:** tor, sigmaos-tor, stream-isolation
 - **Depends on:** —
