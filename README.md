@@ -2,7 +2,7 @@
 
 - **Description:** Tor daemon lifecycle and stream-isolation controller — torrc management, control-port auth, circuit/stream status, bootstrap monitoring, SOCKS reachability checks
 - **Language:** rust · **Maturity:** Beta
-- **Implementation:** Rust crate — 2 source file(s), ~974 non-empty LOC
+- **Implementation:** Rust crate — 2 source file(s), ~1077 non-empty LOC
 - **Tests:** `tests/` present
 - **Provides:** `tor`, `sigmaos-tor`, `stream-isolation`
 
