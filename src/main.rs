@@ -18,6 +18,8 @@ fn usage() -> &'static str {
      \x20 check               verify torrc via `tor --verify-config`\n\
      \x20 write               render the managed torrc model to disk\n\
      \x20 status              query control port (GETINFO status/bootstrap/version)\n\
+     \x20 newnym              request fresh Tor circuits (SIGNAL NEWNYM)\n\
+     \x20 circuits            list active Tor circuits (GETINFO circuit-status)\n\
      \x20 isolation           audit SocksPort IsolateSOCKSAuth coverage\n\
      \x20 socks-check         probe the first SocksPort (SOCKS5 greeting)\n\
      \n\
@@ -186,6 +188,28 @@ fn run(cli: Cli) -> Result<(), TorError> {
                 println!("{{\"socks\":\"ok\"}}");
             } else {
                 println!("{PROG}: SOCKS5 greeting accepted");
+            }
+        }
+        "newnym" => {
+            ctl.signal_newnym()?;
+            if cli.json {
+                println!("{{\"newnym\":true}}");
+            } else {
+                println!("{PROG}: SIGNAL NEWNYM accepted");
+            }
+        }
+        "circuits" => {
+            let circs = ctl.circuits()?;
+            if cli.json {
+                let items: Vec<String> = circs
+                    .iter()
+                    .map(|c| format!("\"{}\"", json_escape(c)))
+                    .collect();
+                println!("{{\"circuits\":[{}]}}", items.join(","));
+            } else {
+                for c in &circs {
+                    println!("{c}");
+                }
             }
         }
         other => {

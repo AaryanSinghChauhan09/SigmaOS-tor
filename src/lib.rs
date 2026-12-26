@@ -509,6 +509,55 @@ impl<R: Runner, T: Tcp> TorController<R, T> {
             .map(|sp| format!("SocksPort {} lacks IsolateSOCKSAuth", sp.addr))
             .collect()
     }
+
+    /// Send `SIGNAL NEWNYM` over the ControlPort to rotate circuits.
+    pub fn signal_newnym(&self) -> TorResult<()> {
+        let cp = self
+            .config
+            .control_port
+            .ok_or_else(|| TorError::Control("no ControlPort configured".into()))?;
+        let cookie = self.read_cookie()?;
+        let cmd = format!("AUTHENTICATE {cookie}\r\nSIGNAL NEWNYM\r\nQUIT\r\n");
+        let reply = self.tcp.exchange(cp, cmd.as_bytes(), 2048)?;
+        let text = String::from_utf8_lossy(&reply);
+        if text.contains("515") || text.contains("AUTH FAILED") || text.contains("513") {
+            return Err(TorError::Control(format!(
+                "auth failed: {}",
+                text.lines().next().unwrap_or("")
+            )));
+        }
+        if !text.contains("250") {
+            return Err(TorError::Control(format!("SIGNAL NEWNYM failed: {text}")));
+        }
+        Ok(())
+    }
+
+    /// Query active circuits via `GETINFO circuit-status`.
+    pub fn circuits(&self) -> TorResult<Vec<String>> {
+        let cp = self
+            .config
+            .control_port
+            .ok_or_else(|| TorError::Control("no ControlPort configured".into()))?;
+        let cookie = self.read_cookie()?;
+        let cmd = format!("AUTHENTICATE {cookie}\r\nGETINFO circuit-status\r\nQUIT\r\n");
+        let reply = self.tcp.exchange(cp, cmd.as_bytes(), 16384)?;
+        let text = String::from_utf8_lossy(&reply);
+        if text.contains("515") || text.contains("AUTH FAILED") || text.contains("513") {
+            return Err(TorError::Control(format!(
+                "auth failed: {}",
+                text.lines().next().unwrap_or("")
+            )));
+        }
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let l = line.trim_end_matches('\r');
+            if l.starts_with("250") || l == "." || l.is_empty() {
+                continue;
+            }
+            out.push(l.to_string());
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -759,5 +808,35 @@ mod tests {
         // Assert
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("127.0.0.1:9150"));
+    }
+
+    #[test]
+    fn control_port_newnym_and_circuits_roundtrip() {
+        // Arrange
+        let dir = tmpdir("newnym");
+        fs::write(dir.join("control_auth_cookie"), [0xabu8; 32]).unwrap();
+        let torrc = dir.join("torrc");
+        fs::write(
+            &torrc,
+            format!(
+                "DataDirectory {}\nControlPort 127.0.0.1:9051\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let tcp = FakeTcp::new();
+        tcp.replies.lock().unwrap().insert(
+            "127.0.0.1:9051".into(),
+            b"250 OK\r\n250+circuit-status=\r\n1 BUILT $A,$B BUILD_FLAGS=NEED_CAPACITY\r\n.\r\n250 OK\r\n".to_vec(),
+        );
+        let ctl = TorController::new("tor".into(), torrc, FakeRunner::new(), tcp).unwrap();
+
+        // Act
+        ctl.signal_newnym().unwrap();
+        let circs = ctl.circuits().unwrap();
+
+        // Assert
+        assert_eq!(circs.len(), 1);
+        assert!(circs[0].contains("BUILT"));
     }
 }
