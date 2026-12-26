@@ -14,8 +14,8 @@ Use this skill whenever modifying `SigmaOS-tor` code, manifests, tests, or docum
 - **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
 - **Provides:** `tor`, `sigmaos-tor`, `stream-isolation`
 - **Depends On:** None declared
-- **Test Evidence:** 10 AAA lib tests + 5 CLI integration tests; fmt/clippy clean; torrc render/parse round-trip, control-port getinfo parsing, SOCKS isolation audit
-- **Next Milestone:** Real tor ControlPort protocol client (AUTHENTICATE/GETINFO over socket), stream/circuit listing, onion-service helpers
+- **Test Evidence:** 11 AAA lib tests + 5 CLI integration tests; fmt/clippy clean; `torrc` render/parse round-trip, `ControlPort` `GETINFO` + `SIGNAL NEWNYM` + `circuit-status`, `IsolateSOCKSAuth` audit, `SOCKS5` greeting probe
+- **Next Milestone:** Live `tor` daemon runtime profile integration in `SigmaOS-ISO` and onion-service helpers
 
 ## 2. Source of Truth
 
@@ -30,7 +30,7 @@ Use this skill whenever modifying `SigmaOS-tor` code, manifests, tests, or docum
 - **SigmaOS Core Mandates:**
   - **No Demo & No Stub:** ship real, tested code; never leave `todo!()` or dummy outputs.
   - **SigmaOS Identity Only:** never leak upstream/external project names into shipped code, comments, or UI. Maintain `GPL-3.0-or-later`.
-  - **SOLID, GRASP & Systems Discipline:** Single Responsibility, Interface Segregation, Separation of Mechanism & Policy, Fail-Fast, Secure Defaults, DRY/KISS/YAGNI.
+  - **SOLID, GRASP & Systems Discipline:** Single Responsibility, Open/Closed, Liskov Substitution, Interface Segregation, Dependency Inversion, Separation of Mechanism & Policy, Law of Demeter, CQS/CQRS, Composition over Inheritance, Gall's Law, Power of Ten, Deutsch Limit, Rule of Three, Boy Scout Rule, FIRST + AAA, Fail-Fast, Secure Defaults, DRY/KISS/YAGNI.
   - **Git & Security Hygiene:** single `main` branch (feature branches only for isolated tests, merged after passing), zero hardcoded secrets, no stale tags/releases.
 - **Domain-Specific Rules:**
   - Separate mechanism (process supervision, socket activation) from policy (service enablement, targets) without hardcoding PID-1 assumptions.
