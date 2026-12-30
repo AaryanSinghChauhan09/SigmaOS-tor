@@ -79,7 +79,7 @@ Architecture: ${ARCH}
 Maintainer: SigmaOS Contributors <sigmaos@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6
+Depends: libc6, tor
 Description: SigmaOS Tor daemon lifecycle and stream-isolation controller
  sigmaos-tor manages Tor daemon lifecycle and stream isolation:
  bootstrap checks, controller commands, and per-stream circuit
