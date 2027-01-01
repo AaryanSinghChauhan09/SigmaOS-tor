@@ -3,7 +3,7 @@
 - **Description:** Tor daemon lifecycle and stream-isolation controller — torrc management, control-port auth, circuit/stream status, bootstrap monitoring, SOCKS reachability checks
 - **Language:** rust · **Maturity:** Beta
 - **Implementation:** Rust crate — 2 source file(s), ~1077 non-empty LOC
-- **Tests:** `tests/` present
+- **Tests:** `tests/` present · ships a `.deb` via `scripts/build-deb.sh`
 - **Provides:** `tor`, `sigmaos-tor`, `stream-isolation`
 
 ## Next milestone
@@ -20,6 +20,11 @@ Real tor ControlPort protocol client (AUTHENTICATE/GETINFO over socket), stream/
 cargo build --release
 cargo run --release --
 # or install: cargo install --path .
+```
+
+```sh
+scripts/build-deb.sh        # emits ./<pkg>_<ver>_*.deb
+sudo apt install ./*.deb      # Debian-track install
 ```
 
 ## What's next
