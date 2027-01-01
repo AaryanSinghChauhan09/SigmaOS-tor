@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-tor
 - **Description:** Tor daemon lifecycle and stream-isolation controller — torrc management, control-port auth, circuit/stream status, bootstrap monitoring, SOCKS reachability checks
-- **Implementation:** Rust — 3 source file(s), ~1087 LOC + 1 shell script(s), ~76 LOC
+- **Implementation:** Rust — 3 source file(s), ~1190 LOC + 2 shell script(s), ~213 LOC
 - **Language:** rust · **Maturity:** Beta
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** chore: sync Cargo.toml description with manifest (2026-12-25)
+- **Last commit:** docs(wiki): add _Sidebar.md navigation generated from wiki pages (2027-01-01)
 - **Working tree:** clean
 
 ## Connection status
