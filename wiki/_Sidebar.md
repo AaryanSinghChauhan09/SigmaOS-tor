@@ -1,6 +1,7 @@
 ## SigmaOS-tor
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-tor — Development Plan
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-tor — Regression Matrix
 - [SIGMAOS-TOR_Wiki](SIGMAOS-TOR_Wiki.md) — SigmaOS-SigmaOS-tor Component Wiki
 
