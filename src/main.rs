@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-tor — Tor daemon lifecycle and stream-isolation controller.
 //!
 //! `check` (tor --verify-config), `write` (render torrc atomically),
